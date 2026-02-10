@@ -1,0 +1,641 @@
+==========================
+=  server.js (BACKEND)   =
+==========================
+const express = require('express');
+const bodyParser = require('body-parser');
+const mysql = require('mysql2/promise');
+const cors = require('cors');
+
+const app = express();
+app.use(cors());
+app.use(bodyParser.json());
+
+// ===== DB CONFIG =====
+const DB_CONFIG = {
+  host: 'localhost',
+  user: 'root',
+  password: 'YOUR_DB_PASSWORD',
+  database: 'YOUR_DB_NAME'
+};
+
+// ===== DB INIT =====
+async function initDb() {
+  const conn = await mysql.createConnection({
+    host: DB_CONFIG.host,
+    user: DB_CONFIG.user,
+    password: DB_CONFIG.password
+  });
+
+  await conn.query(`CREATE DATABASE IF NOT EXISTS \`${DB_CONFIG.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+  await conn.end();
+
+  const dbConn = await mysql.createConnection(DB_CONFIG);
+
+  // users table
+  await dbConn.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      name VARCHAR(100) NOT NULL,
+      email VARCHAR(191) NOT NULL UNIQUE,
+      password VARCHAR(191) NOT NULL,
+      balance INT NOT NULL DEFAULT 0,
+      plans TEXT NULL,
+      user_code VARCHAR(50) NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await dbConn.end();
+  console.log('DB & users table ready');
+}
+
+// helper: parse JSON from plans
+function parsePlans(str) {
+  if (!str) return [];
+  try { return JSON.parse(str); } catch (e) { return []; }
+}
+function stringifyPlans(arr) {
+  return JSON.stringify(arr || []);
+}
+
+// ===== API ROUTES =====
+
+// register
+app.post('/api/register', async (req, res) => {
+  const { name, email, password } = req.body;
+  if (!name || !email || !password) return res.status(400).json({ error: 'All fields required' });
+
+  try {
+    const conn = await mysql.createConnection(DB_CONFIG);
+    const [rows] = await conn.execute('SELECT id FROM users WHERE email = ?', [email]);
+    if (rows.length > 0) {
+      await conn.end();
+      return res.status(400).json({ error: 'Email already used' });
+    }
+
+    const userCode = 'UID-' + Math.floor(100000 + Math.random()*900000);
+
+    await conn.execute(
+      'INSERT INTO users (name, email, password, balance, plans, user_code) VALUES (?,?,?,?,?,?)',
+      [name, email.toLowerCase(), password, 0, stringifyPlans([]), userCode]
+    );
+    const [rows2] = await conn.execute('SELECT * FROM users WHERE email = ?', [email.toLowerCase()]);
+    await conn.end();
+
+    const u = rows2[0];
+    res.json({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      balance: u.balance,
+      plans: parsePlans(u.plans),
+      userCode: u.user_code,
+      createdAt: u.created_at
+    });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// login
+app.post('/api/login', async (req, res) => {
+  const { name, email, password } = req.body;
+  if (!name || !email || !password) return res.status(400).json({ error: 'All fields required' });
+
+  try {
+    const conn = await mysql.createConnection(DB_CONFIG);
+    const [rows] = await conn.execute(
+      'SELECT * FROM users WHERE email = ? AND password = ? AND name = ?',
+      [email.toLowerCase(), password, name]
+    );
+    await conn.end();
+
+    if (rows.length === 0) return res.status(400).json({ error: 'Invalid credentials' });
+
+    const u = rows[0];
+    res.json({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      balance: u.balance,
+      plans: parsePlans(u.plans),
+      userCode: u.user_code,
+      createdAt: u.created_at
+    });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// update user (balance / plans)
+app.post('/api/update-user', async (req, res) => {
+  const { email, balance, plans } = req.body;
+  if (!email) return res.status(400).json({ error: 'Email required' });
+
+  try {
+    const conn = await mysql.createConnection(DB_CONFIG);
+    const [rows] = await conn.execute('SELECT * FROM users WHERE email = ?', [email.toLowerCase()]);
+    if (rows.length === 0) {
+      await conn.end();
+      return res.status(404).json({ error: 'User not found' });
+    }
+    const u = rows[0];
+    const newBalance = (typeof balance === 'number') ? balance : u.balance;
+    const newPlans = plans ? stringifyPlans(plans) : u.plans;
+
+    await conn.execute(
+      'UPDATE users SET balance = ?, plans = ? WHERE email = ?',
+      [newBalance, newPlans, email.toLowerCase()]
+    );
+    const [rows2] = await conn.execute('SELECT * FROM users WHERE email = ?', [email.toLowerCase()]);
+    await conn.end();
+
+    const u2 = rows2[0];
+    res.json({
+      id: u2.id,
+      name: u2.name,
+      email: u2.email,
+      balance: u2.balance,
+      plans: parsePlans(u2.plans),
+      userCode: u2.user_code,
+      createdAt: u2.created_at
+    });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// admin: get all users
+app.get('/api/users', async (req, res) => {
+  try {
+    const conn = await mysql.createConnection(DB_CONFIG);
+    const [rows] = await conn.execute('SELECT * FROM users ORDER BY created_at DESC');
+    await conn.end();
+
+    const list = rows.map(u => ({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      balance: u.balance,
+      plans: parsePlans(u.plans),
+      userCode: u.user_code,
+      createdAt: u.created_at
+    }));
+    res.json(list);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// ===== START =====
+const PORT = 5000;
+
+initDb().then(() => {
+  app.listen(PORT, () => console.log('API running on port', PORT));
+}).catch(e => {
+  console.error('DB init failed', e);
+  process.exit(1);
+});
+
+
+==========================
+=   index.html (FRONT)   =
+==========================
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gaming Income Panel 3D</title>
+<style>
+/* আগের মতই full UI CSS (সংক্ষেপে রেখেছি, সরাসরি কপি করতে পারো) */
+*{box-sizing:border-box;margin:0;padding:0;}
+body{font-family:'Segoe UI',Arial,sans-serif;background:radial-gradient(circle at top,#1f2937 0%,#020617 55%,#000 100%);color:#f9fafb;min-height:100vh;overflow-x:hidden;}
+body::before{content:"";position:fixed;inset:-40%;background:radial-gradient(circle at 10% 20%,rgba(59,130,246,0.20) 0,transparent 55%),radial-gradient(circle at 80% 0%,rgba(16,185,129,0.20) 0,transparent 60%),radial-gradient(circle at 50% 100%,rgba(236,72,153,0.18) 0,transparent 55%);filter:blur(40px);z-index:-2;animation:moveGlow 30s linear infinite alternate;}
+@keyframes moveGlow{0%{transform:translate3d(0,0,0) scale(1);}100%{transform:translate3d(-40px,30px,0) scale(1.1);}}
+header{background:linear-gradient(90deg,rgba(15,23,42,0.96),rgba(15,23,42,0.85));border-bottom:1px solid rgba(56,189,248,0.4);padding:12px 22px;display:flex;justify-content:space-between;align-items:center;box-shadow:0 0 26px rgba(15,23,42,0.9);position:sticky;top:0;z-index:20;}
+header .balance{font-size:18px;display:flex;align-items:center;gap:8px;}
+header .balance span{color:#22d3ee;text-shadow:0 0 6px rgba(34,211,238,0.9),0 0 14px rgba(56,189,248,0.8);}
+header .customer-care{display:flex;align-items:center;gap:10px;}
+header .customer-care a{color:#020617;text-decoration:none;font-weight:600;background:radial-gradient(circle at 0 0,#4ade80,#22c55e);padding:7px 14px;border-radius:999px;box-shadow:0 0 16px rgba(34,197,94,0.9);font-size:13px;}
+.logout-btn{padding:7px 14px;background:radial-gradient(circle at 0 0,#f97373,#ef4444);color:#fee2e2;border:none;border-radius:999px;cursor:pointer;font-size:13px;font-weight:600;box-shadow:0 0 16px rgba(248,113,113,0.9);}
+.container{padding:20px;max-width:1150px;margin:24px auto 40px auto;display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:20px;}
+@media(max-width:900px){.container{grid-template-columns:1fr;}}
+.tilt-wrapper{perspective:1200px;}
+.tilt-card{transform-style:preserve-3d;transition:transform .15s ease-out,box-shadow .15s ease-out,border-color .15s ease-out;}
+.form-section,.plan,#admin-panel{background:linear-gradient(145deg,rgba(15,23,42,0.94),rgba(15,23,42,0.78));border-radius:18px;padding:20px 18px;margin-bottom:16px;border:1px solid rgba(148,163,184,0.5);box-shadow:0 18px 45px rgba(15,23,42,0.85),0 0 25px rgba(56,189,248,0.15);backdrop-filter:blur(18px);position:relative;overflow:hidden;}
+.form-section h3,#admin-panel h3{margin-bottom:12px;font-size:18px;letter-spacing:.08em;text-transform:uppercase;color:#e5e7eb;border-left:3px solid #22d3ee;padding-left:8px;}
+.sub-label{font-size:12px;color:#9ca3af;margin-bottom:8px;}
+.form-section input{padding:10px 12px;margin:6px 0;width:100%;border-radius:12px;border:1px solid rgba(148,163,184,0.55);background:rgba(15,23,42,0.96);color:#e5e7eb;font-size:14px;}
+.form-section button{padding:10px 18px;background:linear-gradient(135deg,#3b82f6,#22d3ee);color:#020617;border:none;border-radius:999px;cursor:pointer;margin-top:10px;font-weight:600;font-size:14px;}
+.plan{display:flex;flex-direction:column;gap:6px;}
+.plan h3{margin:0;font-size:15px;color:#e5e7eb;}
+.plan p{margin:0;font-size:13px;color:#9ca3af;}
+.buy-btn{align-self:flex-start;margin-top:8px;padding:7px 14px;background:linear-gradient(135deg,#22c55e,#4ade80);color:#022c22;border:none;border-radius:999px;font-weight:700;cursor:pointer;font-size:12px;}
+.message{margin-top:8px;font-weight:600;font-size:12px;}
+.admin-user-card{border:1px solid rgba(75,85,99,0.9);padding:10px;margin-bottom:10px;border-radius:14px;background:rgba(15,23,42,0.96);}
+.uid-tag{display:inline-block;padding:4px 9px;border-radius:999px;border:1px solid rgba(56,189,248,0.9);color:#dbeafe;font-size:11px;margin-top:4px;}
+</style>
+</head>
+<body>
+<header>
+  <div class="balance">💰 Balance: <span id="balance">0</span></div>
+  <div class="customer-care">
+    <a href="https://wa.me/544665555" target="_blank">Customer Care</a>
+    <button id="logoutBtn" class="logout-btn" style="display:none;" onclick="logoutUser()">Logout</button>
+  </div>
+</header>
+
+<div class="container">
+  <div>
+    <div class="tilt-wrapper">
+      <div id="login-card" class="tilt-card form-section">
+        <h3>Player Login / Register</h3>
+        <p class="sub-label">গেমিং প্যানেলে ঢুকতে নিচের ফর্মটা পূরণ করো</p>
+        <input type="text" id="username" placeholder="গেমার নাম">
+        <input type="email" id="email" placeholder="ইমেইল">
+        <input type="password" id="password" placeholder="পাসওয়ার্ড">
+        <button onclick="registerUser()">Register</button>
+        <button onclick="loginUser()">Login</button>
+        <div class="message" id="auth-msg"></div>
+      </div>
+    </div>
+
+    <div id="bank-section" class="form-section" style="display:none;">
+      <h3>Deposit / Withdraw</h3>
+      <p class="sub-label">গেম wallet এ টাকা Add / Withdraw করো</p>
+      <h4 style="font-size:13px;color:#e5e7eb;margin-bottom:4px;">Deposit</h4>
+      <div class="message" id="deposit-msg"></div>
+      <button onclick="showDeposit()">Deposit Instructions</button>
+      <h4 style="font-size:13px;color:#e5e7eb;margin-top:16px;margin-bottom:4px;">Withdraw</h4>
+      <input type="number" id="withdraw-amount" placeholder="টাকার পরিমাণ">
+      <button onclick="requestWithdraw()">Withdraw</button>
+      <div class="message" id="withdraw-msg"></div>
+    </div>
+
+    <div id="plans-section" style="display:none;"></div>
+  </div>
+
+  <div>
+    <div class="tilt-wrapper">
+      <div id="admin-login-card" class="tilt-card form-section">
+        <h3>Admin Control Login</h3>
+        <p class="sub-label">Only owner / staff এখানে লগইন করবে</p>
+        <input type="text" id="admin-username" placeholder="Admin Username">
+        <input type="password" id="admin-password" placeholder="Admin Password">
+        <button onclick="adminLogin()">Login as Admin</button>
+        <div class="message" id="admin-login-msg"></div>
+      </div>
+    </div>
+
+    <div id="admin-panel" class="form-section" style="display:none;">
+      <h3>Admin Control Room</h3>
+      <p>সব data server থেকে আসছে, তাই সব device এ একই থাকবে।</p>
+      <p id="admin-total-users" style="margin-top:6px;font-size:13px;color:#e5e7eb;">Total Players: 0</p>
+      <button onclick="loadUsersForAdmin()">Reload Users</button>
+      <button onclick="adminLogout
+();">Logout Admin</button>
+      <div class="message" id="admin-panel-msg"></div>
+      <div id="admin-users-list"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const API_BASE = "http://localhost:5000";
+
+let currentUser = null;
+const ADMIN_USER = "admin";
+const ADMIN_PASS = "123456";
+let isAdminLoggedIn = false;
+
+const plans = [
+  {name:"Plan 1", deposit:500, daily:300},
+  {name:"Plan 2", deposit:1000, daily:500},
+  {name:"Plan 3", deposit:2000, daily:800},
+  {name:"Plan 4", deposit:3000, daily:1200},
+  {name:"Plan 5", deposit:4000, daily:1500},
+  {name:"Plan 6", deposit:5000, daily:2000},
+  {name:"Plan 7", deposit:6000, daily:2500},
+  {name:"Plan 8", deposit:7000, daily:3000},
+  {name:"Plan 9", deposit:8000, daily:3500},
+  {name:"Plan 10", deposit:10000, daily:5000}
+];
+
+function saveCurrentUser(){
+  if(currentUser) localStorage.setItem('currentUser', JSON.stringify(currentUser));
+  else localStorage.removeItem('currentUser');
+}
+
+function renderPlans(){
+  if(!currentUser) return;
+  const container = document.getElementById('plans-section');
+  container.innerHTML = '';
+
+  const codeDiv = document.createElement('div');
+  codeDiv.className = 'form-section';
+  codeDiv.innerHTML = `<h3>Player ID</h3><p class="uid-tag">${currentUser.userCode}</p>`;
+  container.appendChild(codeDiv);
+
+  plans.forEach((plan,index)=>{
+    let div = document.createElement('div');
+    div.className = 'plan';
+    let hasPlan = currentUser.plans && currentUser.plans.includes(plan.name);
+    let btnHtml = '';
+    if(index===0 && !hasPlan){
+      btnHtml = `<button class="buy-btn" onclick="claimFreePlan(${index})">Claim Free Plan</button>`;
+    } else {
+      btnHtml = `<button class="buy-btn" onclick="buyPlan(${index})">Buy Now</button>`;
+    }
+    div.innerHTML = `<h3>${plan.name} • ${plan.deposit} Taka</h3>
+      <p>Daily Income: ${plan.daily} Taka for 90 days</p>
+      ${btnHtml}
+      <div class="message" id="plan-msg-${index}"></div>`;
+    container.appendChild(div);
+  });
+}
+
+function showUserUI(){
+  if(currentUser){
+    document.getElementById('balance').innerText = currentUser.balance;
+    document.getElementById('bank-section').style.display="block";
+    document.getElementById('plans-section').style.display="block";
+    document.getElementById('logoutBtn').style.display="inline-block";
+    renderPlans();
+  }
+}
+
+async function postJSON(url, body){
+  const res = await fetch(url,{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(body)
+  });
+  const data = await res.json();
+  if(!res.ok) throw new Error(data.error || 'Request error');
+  return data;
+}
+
+// register
+async function registerUser(){
+  const msgDiv = document.getElementById('auth-msg');
+  let name = document.getElementById('username').value.trim();
+  let email = document.getElementById('email').value.trim().toLowerCase();
+  let pass = document.getElementById('password').value.trim();
+  if(!name || !email || !pass){
+    msgDiv.style.color="#fb7185";
+    msgDiv.innerText="সব ফিল্ড পূরণ করুন";
+    return;
+  }
+  try{
+    const user = await postJSON(`${API_BASE}/api/register`, {name,email,password:pass});
+    currentUser = user;
+    currentUser.plans = user.plans || [];
+    saveCurrentUser();
+    msgDiv.style.color="#4ade80";
+    msgDiv.innerText="Registration Successful!";
+    showUserUI();
+  }catch(e){
+    msgDiv.style.color="#fb7185";
+    msgDiv.innerText=e.message;
+  }
+}
+
+// login
+async function loginUser(){
+  const msgDiv = document.getElementById('auth-msg');
+  let name = document.getElementById('username').value.trim();
+  let email = document.getElementById('email').value.trim().toLowerCase();
+  let pass = document.getElementById('password').value.trim();
+  if(!name || !email || !pass){
+    msgDiv.style.color="#fb7185";
+    msgDiv.innerText="সব ফিল্ড পূরণ করুন";
+    return;
+  }
+  try{
+    const user = await postJSON(`${API_BASE}/api/login`, {name,email,password:pass});
+    currentUser = user;
+    currentUser.plans = user.plans || [];
+    saveCurrentUser();
+    msgDiv.style.color="#4ade80";
+    msgDiv.innerText="Login Successful!";
+    showUserUI();
+  }catch(e){
+    msgDiv.style.color="#fb7185";
+    msgDiv.innerText=e.message;
+  }
+}
+
+function logoutUser(){
+  currentUser=null;
+  saveCurrentUser();
+  location.reload();
+}
+
+// server sync
+async function syncUserToServer(){
+  if(!currentUser) return;
+  const body = {
+    email: currentUser.email,
+    balance: currentUser.balance,
+    plans: currentUser.plans || []
+  };
+  const updated = await postJSON(`${API_BASE}/api/update-user`, body);
+  currentUser = updated;
+  currentUser.plans = updated.plans || [];
+  saveCurrentUser();
+  document.getElementById('balance').innerText=currentUser.balance;
+}
+
+// plan actions
+async function claimFreePlan(i){
+  const plan = plans[i];
+  if(!currentUser.plans) currentUser.plans=[];
+  if(currentUser.plans.includes(plan.name)) return;
+  currentUser.plans.push(plan.name);
+  currentUser.balance += plan.daily;
+  try{
+    await syncUserToServer();
+    document.getElementById(`plan-msg-${i}`).style.color="#4ade80";
+    document.getElementById(`plan-msg-${i}`).innerText="Free Plan Claimed! Balance Updated.";
+    renderPlans();
+  }catch(e){alert(e.message);}
+}
+
+async function buyPlan(i){
+  const plan = plans[i];
+  const msgDiv=document.getElementById(`plan-msg-${i}`);
+  if(currentUser.plans && currentUser.plans.includes(plan.name)){
+    msgDiv.style.color="#fb7185";
+    msgDiv.innerText="You already bought this plan!";
+    return;
+  }
+  if(!currentUser.plans) currentUser.plans=[];
+  currentUser.plans.push(plan.name);
+  try{
+    await syncUserToServer();
+    msgDiv.style.color="#4ade80";
+    msgDiv.innerText="Plan purchased! (Demo - Balance deduction not implemented)";
+  }catch(e){
+    msgDiv.style.color="#fb7185";
+    msgDiv.innerText=e.message;
+  }
+}
+
+// deposit/withdraw demo
+function showDeposit(){
+  const msgDiv=document.getElementById('deposit-msg');
+  msgDiv.style.color="#38bdf8";
+  msgDiv.innerHTML=`
+    বিকাশ নাম্বার: <span style="color:#22d3ee;">01777777787</span><br>
+    এই নাম্বারে টাকা সেন্ড মানি করুন।<br>
+    কিছুক্ষণ অপেক্ষা করুন।<br>
+    নিচে ট্রানজেকশন কোড দিন: 
+    <input type="text" id="transactionCode" placeholder="ট্রানজেকশন কোড"><br>
+    <button onclick="depositOk()">OK</button>
+    <span id="transaction-success" style="margin-left:10px;font-weight:bold;"></span>
+  `;
+}
+function depositOk(){
+  const txnCode=document.getElementById('transactionCode').value.trim();
+  const successSpan=document.getElementById('transaction-success');
+  const msgDiv=document.getElementById('deposit-msg');
+  if(txnCode.length>0){
+    successSpan.style.color="#4ade80";
+    successSpan.innerText="✅ Successful";
+    msgDiv.style.color="#38bdf8";
+  }else{
+    successSpan.style.color="#fb7185";
+    successSpan.innerText="❌ Invalid Code";
+  }
+}
+async function requestWithdraw(){
+  const msgDiv=document.getElementById('withdraw-msg');
+  let amt=parseInt(document.getElementById('withdraw-amount').value);
+  if(isNaN(amt)||amt<=0){
+    msgDiv.style.color="#fb7185";
+    msgDiv.innerText="সঠিকভাবে টাকা লিখুন";
+    return;
+  }
+  if(amt>currentUser.balance){
+    msgDiv.style.color="#fb7185";
+    msgDiv.innerText="Balance কম আছে";
+    return;
+  }
+  let userNum=prompt(`আপনি ${amt} টাকা উইথড্র করতে যাচ্ছেন। 11 digit নাম্বার লিখুন:`);
+  if(userNum && /^[0-9]{11}$/.test(userNum)){
+    currentUser.balance-=amt;
+    try{
+      await syncUserToServer();
+      msgDiv.style.color="#4ade80";
+      msgDiv.innerText=`${amt} টাকা কেটে নেওয়া হয়েছে। বাকি ব্যালেন্স: ${currentUser.balance} Taka`;
+    }catch(e){
+      msgDiv.style.color="#fb7185";
+      msgDiv.innerText=e.message;
+    }
+  }else{
+    msgDiv.style.color="#fb7185";
+    msgDiv.innerText="নম্বর সঠিক নয়!";
+  }
+  document.getElementById('withdraw-amount').value='';
+}
+
+// admin
+async function adminLogin(){
+  const u=document.getElementById('admin-username').value.trim();
+  const p=document.getElementById('admin-password').value.trim();
+  const msg=document.getElementById('admin-login-msg');
+  if(u===ADMIN_USER && p===ADMIN_PASS){
+    isAdminLoggedIn=true;
+    msg.style.color="#4ade80";
+    msg.innerText="Admin login successful!";
+    document.getElementById('admin-panel').style.display="block";
+    loadUsersForAdmin();
+  }else{
+    msg.style.color="#fb7185";
+    msg.innerText="Wrong admin username or password!";
+  }
+}
+function adminLogout(){
+  isAdminLoggedIn=false;
+  document.getElementById('admin-panel').style.display="none";
+  document.getElementById('admin-login-msg').innerText="";
+  document.getElementById('admin-panel-msg').innerText="";
+}
+
+async function loadUsersForAdmin(){
+  if(!isAdminLoggedIn){alert("Admin not logged in!");return;}
+  try{
+    const res=await fetch(`${API_BASE}/api/users`);
+    const users=await res.json();
+    const wrap=document.getElementById('admin-users-list');
+    const totalSpan=document.getElementById('admin-total-users');
+    totalSpan.innerText="Total Players: "+users.length;
+    wrap.innerHTML="";
+    if(users.length===0){
+      wrap.innerHTML="<p>কোনো player পাওয়া যায়নি</p>";
+      return;
+    }
+    users.forEach((u,idx)=>{
+      const div=document.createElement('div');
+      div.className="admin-user-card";
+      const plansText=u.plans && u.plans.length?u.plans.join(", "):"No plans";
+      const d=new Date(u.createdAt);
+      const createdText=d.toLocaleString();
+      div.innerHTML=`
+        <p><strong>Name:</strong> ${u.name}</p>
+        <p><strong>Email:</strong> ${u.email}</p>
+        <p><strong>UID:</strong> <span class="uid-tag">${u.userCode || ""}</span></p>
+        <p><strong>Joined:</strong> ${createdText}</p>
+        <p><strong>Balance:</strong> ${u.balance} Taka</p>
+        <p><strong>Plans:</strong> ${plansText}</p>
+      `;
+      wrap.appendChild(div);
+    });
+  }catch(e){
+    document.getElementById('admin-panel-msg').style.color="#fb7185";
+    document.getElementById('admin-panel-msg').innerText=e.message;
+  }
+}
+
+// tilt
+function addTiltEffect(id){
+  const card=document.getElementById(id);
+  if(!card) return;
+  const maxRotate=10;
+  card.addEventListener('mousemove',e=>{
+    const rect=card.getBoundingClientRect();
+    const x=e.clientX-rect.left;
+    const y=e.clientY-rect.top;
+    const centerX=rect.width/2;
+    const centerY=rect.height/2;
+    const rotateY=((x-centerX)/centerX)*maxRotate*-1;
+    const rotateX=((y-centerY)/centerY)*maxRotate;
+    card.style.transform=`rotateX(${rotateX}deg) rotateY(${rotateY}deg) translateZ(8px)`;
+    card.classList.add('tilt-active');
+  });
+  card.addEventListener('mouseleave',()=>{
+    card.style.transform='rotateX(0deg) rotateY(0deg) translateZ(0)';
+    card.classList.remove('tilt-active');
+  });
+}
+addTiltEffect('login-card');
+addTiltEffect('admin-login-card');
+
+// init
+(function(){
+  const saved=localStorage.getItem('currentUser');
+  if(saved){
+    try{
+      currentUser=JSON.parse(saved);
+      showUserUI();
+    }catch(e){}
+  }
+})();
+</script>
+</body>
+</html>
